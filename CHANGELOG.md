@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.1
+
+Relicensed from MBSL back to BSD 3-Clause, the same licence as the C++ `netcode`. No code change.
+
 ## v1.2.0
 
 Upgrades the wire protocol to **`NETCODE 1.03`** (interoperable with C `netcode` v1.5.0),

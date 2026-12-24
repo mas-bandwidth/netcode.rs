@@ -3132,4 +3132,128 @@ mod tests {
         assert!(audit.num_pairs() > 0);
         assert_eq!(audit.repeats(), 0);
     }
+
+    /// What a client holds after its connection request: the challenge the server sent it.
+    struct TestChallenge {
+        from: SocketAddr,
+        encryption_index: usize,
+        sequence: u64,
+        data: [u8; CHALLENGE_TOKEN_BYTES],
+    }
+
+    fn request_challenge(
+        server: &mut Server,
+        network: &socket::MemoryNetwork,
+        private_key: &Key,
+        client_id: u64,
+        user_byte: u8,
+    ) -> TestChallenge {
+        let connect_token = generate_connect_token_at(
+            &[server.address()],
+            &[server.address()],
+            TEST_TIMESTAMP,
+            TEST_TOKEN_EXPIRY,
+            TEST_TOKEN_TIMEOUT,
+            client_id,
+            TEST_PROTOCOL_ID,
+            private_key,
+            &[user_byte; USER_DATA_BYTES],
+        )
+        .unwrap();
+        let token = ConnectToken::read(&connect_token).unwrap();
+        let client_salt = [user_byte; CONNECT_SALT_BYTES];
+        let request = Packet::Request {
+            protocol_id: token.protocol_id,
+            expire_timestamp: token.expire_timestamp,
+            nonce: token.nonce,
+            private_data: token.private_data.clone(),
+            client_salt,
+        };
+        let mut buffer = [0u8; MAX_PACKET_BYTES];
+        let bytes =
+            write_packet(&request, &mut buffer, 0, &[0; KEY_BYTES], token.protocol_id).unwrap();
+
+        let client = network.bind(test_address(0));
+        client.send_to(&buffer[..bytes], server.address());
+        server.update_at(0.0, TEST_TIMESTAMP);
+
+        let (bytes, _) = client.recv_from(&mut buffer).expect("the server sent no challenge");
+        let server_nonce = crate::packet::peek_handshake_server_nonce(&buffer[..bytes]).unwrap();
+        let key =
+            crypto::derive_packet_key(&token.server_to_client_key, &client_salt, &server_nonce);
+        let Some((Packet::Challenge { challenge_token_sequence, challenge_token_data, .. }, _)) =
+            read_packet(
+                &mut buffer[..bytes],
+                Some(&key),
+                TEST_PROTOCOL_ID,
+                TEST_TIMESTAMP,
+                None,
+                AllowedPackets::CLIENT,
+                None,
+            )
+        else {
+            panic!("the server's answer is not a challenge");
+        };
+
+        let from = client.local_addr();
+        TestChallenge {
+            from,
+            encryption_index: server
+                .encryption_manager
+                .find_encryption_mapping(from, 0.0)
+                .expect("no encryption mapping"),
+            sequence: challenge_token_sequence,
+            data: challenge_token_data,
+        }
+    }
+
+    /// A connection response is accepted only with the challenge sent for its own connect
+    /// token.
+    #[test]
+    fn connection_response_takes_only_its_own_challenge() {
+        let network = socket::MemoryNetwork::new();
+        let private_key = crypto::generate_key();
+        let mut server =
+            Server::new_in_memory(&network, test_address(0), TEST_PROTOCOL_ID, &private_key, 0.0)
+                .unwrap();
+        server.start_at(4, TEST_START_TIMESTAMP).unwrap();
+
+        let x = request_challenge(&mut server, &network, &private_key, 0x1111, 0xA1);
+        let y = request_challenge(&mut server, &network, &private_key, 0x2222, 0xB2);
+
+        // y answers with x's challenge: nobody connects
+        server.process_connection_response(y.from, x.sequence, x.data, Some(y.encryption_index));
+        assert_eq!(server.num_connected_clients(), 0);
+
+        // y answers with its own challenge and connects as itself
+        server.process_connection_response(y.from, y.sequence, y.data, Some(y.encryption_index));
+        assert_eq!(server.num_connected_clients(), 1);
+        assert_eq!(server.client_id(0), 0x2222);
+        assert_eq!(server.client_user_data(0), Some(&[0xB2; USER_DATA_BYTES]));
+
+        // and x still connects with its own
+        server.process_connection_response(x.from, x.sequence, x.data, Some(x.encryption_index));
+        assert_eq!(server.num_connected_clients(), 2);
+        assert_eq!(server.client_id(1), 0x1111);
+        assert_eq!(server.client_user_data(1), Some(&[0xA1; USER_DATA_BYTES]));
+    }
+
+    /// One update reads a limited number of datagrams, however many are waiting.
+    #[test]
+    fn receive_packets_stops_at_the_limit() {
+        let network = socket::MemoryNetwork::new();
+        let private_key = crypto::generate_key();
+        let mut server =
+            Server::new_in_memory(&network, test_address(0), TEST_PROTOCOL_ID, &private_key, 0.0)
+                .unwrap();
+        server.start_at(1, TEST_START_TIMESTAMP).unwrap();
+        let from = test_address(40000);
+        let mut calls = 0;
+        server.receive_packets_with(TEST_TIMESTAMP, |_, buffer| {
+            calls += 1;
+            buffer[0] = 0xFF; // no packet starts with this byte
+            (calls <= 64 * MAX_CLIENTS + 10).then_some((1, from))
+        });
+        assert_eq!(calls, 64 * MAX_CLIENTS);
+    }
 }

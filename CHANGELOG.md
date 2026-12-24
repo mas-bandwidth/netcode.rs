@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.2
+
+- A connection response must belong to the token it was sent for (C `netcode` v1.5.1).
+- One update reads a limited number of datagrams: up to 256 for each client socket, and 64
+  for each possible client on a server. The rest waits for the next update.
+
 ## v1.2.1
 
 Relicensed from MBSL back to BSD 3-Clause, the same licence as the C++ `netcode`. No code change.

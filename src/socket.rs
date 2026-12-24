@@ -203,7 +203,8 @@ pub(crate) fn create_socket(address: SocketAddr) -> io::Result<Transport> {
 /// work done when the socket reports an error that does not clear on its own.
 const MAX_RECEIVE_ERRORS: usize = 16;
 
-/// Receives one packet if available. Returns `None` when the socket would block.
+/// Receives one packet if available. Returns `None` when the socket would block. An empty
+/// datagram is returned with a size of zero, for the caller to count and skip.
 pub(crate) fn receive_packet(socket: &Transport, buffer: &mut [u8]) -> Option<(usize, SocketAddr)> {
     match socket {
         Transport::Udp(socket) => receive_packet_with(buffer, |buffer| socket.recv_from(buffer)),
@@ -218,8 +219,8 @@ pub(crate) fn receive_packet(socket: &Transport, buffer: &mut [u8]) -> Option<(u
 }
 
 /// Receive loop, parameterised over the actual receive call so the queue
-/// handling can be exercised without a live socket. Empty datagrams are legal
-/// and are skipped; only a would-block ends the receive queue for this call.
+/// handling can be exercised without a live socket. An empty datagram is legal and
+/// is not the end of the receive queue; only a would-block is.
 pub(crate) fn receive_packet_with(
     buffer: &mut [u8],
     mut recv_from: impl FnMut(&mut [u8]) -> io::Result<(usize, SocketAddr)>,
@@ -227,7 +228,6 @@ pub(crate) fn receive_packet_with(
     let mut errors = 0;
     loop {
         match recv_from(buffer) {
-            Ok((0, _)) => continue,
             Ok((packet_bytes, from)) => return Some((packet_bytes, normalize_address(from))),
             Err(error) => match error.kind() {
                 io::ErrorKind::WouldBlock => return None,
@@ -382,15 +382,16 @@ mod tests {
     }
 
     #[test]
-    fn empty_datagrams_are_skipped_not_treated_as_drained() {
+    fn empty_datagrams_are_returned_not_treated_as_drained() {
         let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
-        let mut results = vec![Ok((0, addr)), Ok((0, addr)), Ok((5, addr))].into_iter();
+        let mut results = vec![Ok((0, addr)), Ok((5, addr))].into_iter();
         let mut buffer = [0u8; 64];
 
         let received = receive_packet_with(&mut buffer, |_| results.next().unwrap());
+        assert_eq!(received, Some((0, addr)));
 
+        let received = receive_packet_with(&mut buffer, |_| results.next().unwrap());
         assert_eq!(received, Some((5, addr)));
-        assert!(results.next().is_none(), "the packet after the empty datagrams was not read");
     }
 
     #[test]

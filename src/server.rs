@@ -327,6 +327,9 @@ fn pending_mapping_expire_time(
 
 // ----------------------------------------------------------------
 
+/// The most datagrams one update reads.
+const SERVER_MAX_RECEIVE_PACKETS: usize = 64 * MAX_CLIENTS;
+
 const MAX_CONNECT_TOKEN_ENTRIES: usize = MAX_CLIENTS * 8;
 
 /// A history of connect tokens seen by the server, keyed by token HMAC, so a token
@@ -863,7 +866,8 @@ impl Server {
     }
 
     /// One receive drain: reads and processes packets until `receive` reports the
-    /// receive queue is empty. Parameterised over the receive call so the drain can be
+    /// receive queue is empty, or the limit for one update is reached. The rest waits for
+    /// the next update. Parameterised over the receive call so the drain can be
     /// exercised without a live socket.
     fn receive_packets_with(
         &mut self,
@@ -871,7 +875,10 @@ impl Server {
         mut receive: impl FnMut(&Self, &mut [u8]) -> Option<(usize, SocketAddr)>,
     ) {
         let mut packet_data = [0u8; MAX_PACKET_BYTES];
-        while let Some((packet_bytes, from)) = receive(self, &mut packet_data) {
+        for _ in 0..SERVER_MAX_RECEIVE_PACKETS {
+            let Some((packet_bytes, from)) = receive(self, &mut packet_data) else {
+                break;
+            };
             self.read_and_process_packet(from, &mut packet_data[..packet_bytes], current_timestamp);
         }
     }
@@ -1163,6 +1170,7 @@ impl Server {
         if token::encrypt_challenge_token(
             &mut challenge_token_data,
             self.challenge_sequence,
+            &mac,
             &self.challenge_key,
         )
         .is_err()
@@ -1193,9 +1201,25 @@ impl Server {
         mut challenge_token_data: [u8; CHALLENGE_TOKEN_BYTES],
         encryption_index: Option<usize>,
     ) {
+        let Some(encryption_index) = encryption_index else {
+            debug!("server ignored connection response. no packet send key");
+            return;
+        };
+
+        // the challenge must belong to the connect token this mapping was added for
+        let Some((_, connect_token_mac)) =
+            self.encryption_manager.connect_token_entry(encryption_index)
+        else {
+            debug!(
+                "server ignored connection response. no connect token for this encryption mapping"
+            );
+            return;
+        };
+
         if token::decrypt_challenge_token(
             &mut challenge_token_data,
             challenge_token_sequence,
+            &connect_token_mac,
             &self.challenge_key,
         )
         .is_err()
@@ -1205,11 +1229,6 @@ impl Server {
         }
 
         let challenge_token = ChallengeToken::read(&challenge_token_data);
-
-        let Some(encryption_index) = encryption_index else {
-            debug!("server ignored connection response. no packet send key");
-            return;
-        };
 
         if self.find_client_index_by_address(from).is_some() {
             debug!(

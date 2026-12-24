@@ -24,8 +24,8 @@ use crate::token::{
     ChallengeToken, ConnectToken, PrivateConnectToken,
 };
 use crate::{
-    CONNECT_SALT_BYTES, CONNECT_TOKEN_BYTES, KEY_BYTES, Key, MAX_PACKET_BYTES, SERVER_NONCE_BYTES,
-    USER_DATA_BYTES, UserData,
+    CONNECT_SALT_BYTES, CONNECT_TOKEN_BYTES, KEY_BYTES, Key, MAC_BYTES, MAX_PACKET_BYTES,
+    SERVER_NONCE_BYTES, USER_DATA_BYTES, UserData,
 };
 
 const VECTOR_PROTOCOL_ID: u64 = 0x1122334455667788;
@@ -187,14 +187,17 @@ fn connect_token_reads_c_vector() {
 fn challenge_token_matches_c() {
     let challenge_token = ChallengeToken { client_id: VECTOR_CLIENT_ID, user_data: user_data() };
 
+    // the challenge token belongs to the vectors' connect token
+    let mac = PRIVATE_TOKEN_ENCRYPTED.last_chunk::<MAC_BYTES>().unwrap();
+
     let mut buffer = [0u8; CHALLENGE_TOKEN_BYTES];
     challenge_token.write(&mut buffer);
-    token::encrypt_challenge_token(&mut buffer, VECTOR_CHALLENGE_SEQUENCE, &challenge_key())
+    token::encrypt_challenge_token(&mut buffer, VECTOR_CHALLENGE_SEQUENCE, mac, &challenge_key())
         .unwrap();
     assert_eq!(&buffer, CHALLENGE_TOKEN_ENCRYPTED);
 
     let mut buffer = *CHALLENGE_TOKEN_ENCRYPTED;
-    token::decrypt_challenge_token(&mut buffer, VECTOR_CHALLENGE_SEQUENCE, &challenge_key())
+    token::decrypt_challenge_token(&mut buffer, VECTOR_CHALLENGE_SEQUENCE, mac, &challenge_key())
         .unwrap();
     let output = ChallengeToken::read(&buffer);
     assert_eq!(output.client_id, VECTOR_CLIENT_ID);

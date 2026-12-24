@@ -13,8 +13,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::bytes::{Reader, Writer};
 use crate::crypto::{self, XNONCE_BYTES};
 use crate::{
-    CONNECT_TOKEN_BYTES, Error, KEY_BYTES, Key, MAX_SERVERS_PER_CONNECT, USER_DATA_BYTES, UserData,
-    VERSION_INFO,
+    CONNECT_TOKEN_BYTES, Error, KEY_BYTES, Key, MAC_BYTES, MAX_SERVERS_PER_CONNECT,
+    USER_DATA_BYTES, UserData, VERSION_INFO,
 };
 
 pub(crate) const CONNECT_TOKEN_PRIVATE_BYTES: usize = 1024;
@@ -173,21 +173,25 @@ impl ChallengeToken {
 }
 
 /// Encrypts the first 284 bytes of the buffer in place using the challenge sequence
-/// number as the nonce, storing the HMAC in the last 16 bytes.
+/// number as the nonce, storing the HMAC in the last 16 bytes. The challenge token belongs
+/// to the connect token it was made for: the HMAC of that private connect token is the
+/// associated data, so it decrypts only with the same connect token.
 pub(crate) fn encrypt_challenge_token(
     buffer: &mut [u8; CHALLENGE_TOKEN_BYTES],
     sequence: u64,
+    connect_token_mac: &[u8; MAC_BYTES],
     key: &Key,
 ) -> Result<(), Error> {
-    crypto::encrypt_aead(buffer, &[], &crypto::sequence_nonce(sequence), key)
+    crypto::encrypt_aead(buffer, connect_token_mac, &crypto::sequence_nonce(sequence), key)
 }
 
 pub(crate) fn decrypt_challenge_token(
     buffer: &mut [u8; CHALLENGE_TOKEN_BYTES],
     sequence: u64,
+    connect_token_mac: &[u8; MAC_BYTES],
     key: &Key,
 ) -> Result<(), Error> {
-    crypto::decrypt_aead(buffer, &[], &crypto::sequence_nonce(sequence), key)
+    crypto::decrypt_aead(buffer, connect_token_mac, &crypto::sequence_nonce(sequence), key)
 }
 
 // ----------------------------------------------------------------
@@ -480,8 +484,14 @@ mod tests {
 
         let mut buffer = [0u8; CHALLENGE_TOKEN_BYTES];
         token.write(&mut buffer);
-        encrypt_challenge_token(&mut buffer, sequence, &key).unwrap();
-        decrypt_challenge_token(&mut buffer, sequence, &key).unwrap();
+        let mac = [0xA1; MAC_BYTES];
+        encrypt_challenge_token(&mut buffer, sequence, &mac, &key).unwrap();
+
+        // it does not decrypt with another connect token
+        let mut other = buffer;
+        assert!(decrypt_challenge_token(&mut other, sequence, &[0xB2; MAC_BYTES], &key).is_err());
+
+        decrypt_challenge_token(&mut buffer, sequence, &mac, &key).unwrap();
 
         let output = ChallengeToken::read(&buffer);
         assert_eq!(output.client_id, token.client_id);

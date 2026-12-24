@@ -626,7 +626,8 @@ impl Client {
         // rather than left queued. the socket borrow is scoped to the receive call so
         // packet processing can borrow self mutably.
         for ipv4 in [true, false] {
-            loop {
+            // the limit is what the receive queue holds. the rest waits for the next update
+            for _ in 0..PACKET_QUEUE_SIZE {
                 let socket =
                     if ipv4 { self.socket_ipv4.as_ref() } else { self.socket_ipv6.as_ref() };
                 let Some(socket) = socket else {
@@ -636,7 +637,9 @@ impl Client {
                 else {
                     break;
                 };
-                if self.state.is_connecting() || self.state == ClientState::Connected {
+                if packet_bytes > 0
+                    && (self.state.is_connecting() || self.state == ClientState::Connected)
+                {
                     self.process_packet(from, &mut packet_data[..packet_bytes], current_timestamp);
                 }
             }
